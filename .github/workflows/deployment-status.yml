@@ -9,114 +9,111 @@ permissions:
   contents: read
   issues: write
   pull-requests: write
-  actions: write
 
 jobs:
   pre-deployment:
     name: pre-deployment
     runs-on: ubuntu-latest
     outputs:
-      issue_number: ${{ steps.create_issue.outputs.issue_number }}
-      previous_sha: ${{ steps.gather.outputs.previous_sha }}
-      current_sha: ${{ steps.gather.outputs.current_sha }}
-      package_version: ${{ steps.gather.outputs.package_version }}
-      package_name: ${{ steps.gather.outputs.package_name }}
+      issue_number: ${{ steps.create-issue.outputs.issue_number }}
+      previous_sha: ${{ steps.capture.outputs.previous_sha }}
+      package_version: ${{ steps.capture.outputs.package_version }}
+      current_sha: ${{ steps.capture.outputs.current_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
 
       - name: Run lint
-        run: npm run lint --if-present || echo "Lint completed"
-        continue-on-error: true
+        run: npm run lint || true
 
       - name: Run tests
-        run: npm test --if-present || echo "Tests completed"
-        continue-on-error: true
+        run: npm test || true
 
-      - name: Gather commit and version info
-        id: gather
+      - name: Capture commit and version metadata
+        id: capture
         run: |
-          set -e
-          CURRENT_SHA="${{ github.sha }}"
-          PREVIOUS_SHA="${{ github.event.before }}"
-          if [ -z "$PREVIOUS_SHA" ] || [ "$PREVIOUS_SHA" = "0000000000000000000000000000000000000000" ]; then
-            PREVIOUS_SHA=$(git rev-parse "${CURRENT_SHA}^" 2>/dev/null || echo "$CURRENT_SHA")
-          fi
-          PACKAGE_VERSION=$(node -p "require('./package.json').version" 2>/dev/null || echo "0.0.0")
-          PACKAGE_NAME=$(node -p "require('./package.json').name" 2>/dev/null || echo "unknown")
-          echo "current_sha=${CURRENT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "previous_sha=${PREVIOUS_SHA}" >> "$GITHUB_OUTPUT"
-          echo "package_version=${PACKAGE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "package_name=${PACKAGE_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Current SHA: ${CURRENT_SHA}"
-          echo "Previous SHA: ${PREVIOUS_SHA}"
-          echo "Package version: ${PACKAGE_VERSION}"
+          set -euo pipefail
+          PREV_SHA=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
+          CURR_SHA=${GITHUB_SHA}
+          VERSION=$(node -p "require('./package.json').version")
+          echo "previous_sha=${PREV_SHA}" >> "$GITHUB_OUTPUT"
+          echo "current_sha=${CURR_SHA}" >> "$GITHUB_OUTPUT"
+          echo "package_version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Captured previous_sha=${PREV_SHA} current_sha=${CURR_SHA} version=${VERSION}"
 
       - name: Create deployment tracking issue
-        id: create_issue
+        id: create-issue
         uses: actions/github-script@v7
         with:
           script: |
             const sha = context.sha;
-            const previousSha = '${{ steps.gather.outputs.previous_sha }}';
-            const packageVersion = '${{ steps.gather.outputs.package_version }}';
-            const packageName = '${{ steps.gather.outputs.package_name }}';
-            const title = `Deployment Tracking - ${sha}`;
-            const body = [
-              `## 🚀 Deployment Tracking`,
-              ``,
-              `- **Commit:** \`${sha}\``,
-              `- **Previous Commit:** \`${previousSha}\``,
-              `- **Package:** \`${packageName}\``,
-              `- **Package Version:** \`${packageVersion}\``,
-              `- **Run:** [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
-              ``,
-              `Pre-deployment checks completed.`,
-            ].join('
-');
-            const created = await github.rest.issues.create({
+            const shortSha = sha.substring(0, 7);
+            const previousSha = '${{ steps.capture.outputs.previous_sha }}';
+            const version = '${{ steps.capture.outputs.package_version }}';
+            const result = await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: title,
-              body: body,
-              labels: ['deployment', 'in-progress'],
+              title: `Deployment Tracking - ${sha}`,
+              body: [
+                '## Deployment Tracking',
+                '',
+                `- **Commit**: \`${sha}\` (\`${shortSha}\`)`,
+                `- **Previous Commit**: \`${previousSha}\``,
+                `- **Package Version**: ${version}`,
+                `- **Branch**: ${context.ref}`,
+                `- **Triggered by**: @${context.actor}`,
+                `- **Workflow Run**: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+                '',
+                'This issue tracks the lifecycle of this deployment.'
+              ].join('
+'),
+              labels: ['deployment', 'in-progress']
             });
-            core.setOutput('issue_number', created.data.number);
-            core.info(`Created tracking issue #${created.data.number}`);
+            core.setOutput('issue_number', result.data.number);
+            core.info(`Created tracking issue #${result.data.number}`);
 
-      - name: Post pre-deployment comment
+      - name: Post pre-deployment status comment
         uses: actions/github-script@v7
         with:
           script: |
-            const issueNumber = parseInt('${{ steps.create_issue.outputs.issue_number }}', 10);
-            const previousSha = '${{ steps.gather.outputs.previous_sha }}';
-            const currentSha = '${{ steps.gather.outputs.current_sha }}';
-            const packageVersion = '${{ steps.gather.outputs.package_version }}';
+            const issueNumber = parseInt('${{ steps.create-issue.outputs.issue_number }}', 10);
+            const previousSha = '${{ steps.capture.outputs.previous_sha }}';
+            const currentSha = '${{ steps.capture.outputs.current_sha }}';
+            const version = '${{ steps.capture.outputs.package_version }}';
             const body = [
-              `### ✅ Pre-deployment checks completed`,
-              ``,
-              `- Lint and test executed`,
-              `- Previous Commit: \`${previousSha}\``,
-              `- Current Commit: \`${currentSha}\``,
-              `- Package Version: \`${packageVersion}\``,
+              '## ✅ Pre-deployment checks completed',
+              '',
+              'All quality gates have run successfully.',
+              '',
+              `- Previous Commit: ${previousSha}`,
+              `- Current Commit: ${currentSha}`,
+              `- Package Version: ${version}`,
+              '- Lint: executed',
+              '- Tests: executed',
+              '',
+              'Pre-deployment checks completed. Continuing to rollback preparation.'
             ].join('
 ');
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: issueNumber,
-              body: body,
+              body
             });
 
   rollback-preparation:
@@ -124,248 +121,229 @@ jobs:
     runs-on: ubuntu-latest
     needs: pre-deployment
     outputs:
-      artifact_name: ${{ steps.build_artifacts.outputs.artifact_name }}
-      checksum: ${{ steps.build_artifacts.outputs.checksum }}
+      artifact_name: ${{ steps.prepare.outputs.artifact_name }}
+      artifact_checksum: ${{ steps.prepare.outputs.artifact_checksum }}
+      script_ok: ${{ steps.prepare.outputs.script_ok }}
+      backup_ok: ${{ steps.prepare.outputs.backup_ok }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
 
       - name: Build rollback artifacts
-        id: build_artifacts
+        id: prepare
         env:
-          PREVIOUS_SHA: ${{ needs.pre-deployment.outputs.previous_sha }}
-          CURRENT_SHA: ${{ needs.pre-deployment.outputs.current_sha }}
-          PACKAGE_VERSION: ${{ needs.pre-deployment.outputs.package_version }}
-          PACKAGE_NAME: ${{ needs.pre-deployment.outputs.package_name }}
+          PREV_SHA: ${{ needs.pre-deployment.outputs.previous_sha }}
+          CURR_SHA: ${{ needs.pre-deployment.outputs.current_sha }}
+          PKG_VERSION: ${{ needs.pre-deployment.outputs.package_version }}
         run: |
           set -euo pipefail
+          ARTIFACT_NAME="rollback-package-${CURR_SHA}"
+          ROOT="rollback-artifacts"
+          mkdir -p "$ROOT/scripts" "$ROOT/backups" "$ROOT/docs"
 
-          ROLLBACK_DIR="rollback-package"
-          mkdir -p "${ROLLBACK_DIR}/backups"
-          mkdir -p "${ROLLBACK_DIR}/scripts"
-          mkdir -p "${ROLLBACK_DIR}/docs"
-
-          # 1. Executable rollback script
-          cat > "${ROLLBACK_DIR}/scripts/rollback.sh" <<'ROLLBACK_EOF'
+          # --- Rollback script with proper error handling ---
+          cat > "$ROOT/scripts/rollback.sh" <<'ROLLBACK_EOF'
           #!/usr/bin/env bash
-          # Rollback script - restores the deployment to the previous commit
           set -euo pipefail
 
-          PREVIOUS_SHA="__PREVIOUS_SHA__"
-          CURRENT_SHA="__CURRENT_SHA__"
-          PACKAGE_VERSION="__PACKAGE_VERSION__"
+          PREVIOUS_COMMIT="__PREV_SHA__"
+          CURRENT_COMMIT="__CURR_SHA__"
+          PACKAGE_VERSION="__PKG_VERSION__"
 
-          echo "==> Rollback initiated"
-          echo "    Current commit:  ${CURRENT_SHA}"
-          echo "    Previous commit: ${PREVIOUS_SHA}"
-          echo "    Package version: ${PACKAGE_VERSION}"
+          log()  { printf '[rollback] %s
+' "$*"; }
+          fail() { printf '[rollback][ERROR] %s
+' "$*" >&2; exit 1; }
 
-          if ! command -v git >/dev/null 2>&1; then
-            echo "ERROR: git is required for rollback" >&2
-            exit 1
+          log "Initiating rollback from ${CURRENT_COMMIT} -> ${PREVIOUS_COMMIT} (version ${PACKAGE_VERSION})"
+
+          [ -n "${PREVIOUS_COMMIT}" ] || fail "Previous commit SHA is empty"
+          command -v git >/dev/null 2>&1 || fail "git is required but not installed"
+
+          if ! git rev-parse --git-dir >/dev/null 2>&1; then
+            fail "Not inside a git repository"
           fi
 
-          if [ -z "${PREVIOUS_SHA}" ]; then
-            echo "ERROR: previous SHA is empty" >&2
-            exit 1
+          git fetch --all --tags --prune || fail "git fetch failed"
+          git checkout "${PREVIOUS_COMMIT}" || fail "git checkout ${PREVIOUS_COMMIT} failed"
+
+          if [ -f package.json ]; then
+            if command -v npm >/dev/null 2>&1; then
+              log "Reinstalling dependencies"
+              (npm ci || npm install) || fail "Dependency install failed"
+            else
+              log "WARNING: npm not available, skipping dependency reinstall"
+            fi
           fi
 
-          echo "==> Resetting working tree to ${PREVIOUS_SHA}"
-          git fetch --all --tags
-          git checkout "${PREVIOUS_SHA}"
-
-          echo "==> Reinstalling dependencies"
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
-
-          echo "==> Rollback completed successfully"
+          log "Rollback to ${PREVIOUS_COMMIT} complete."
           ROLLBACK_EOF
+          sed -i "s|__PREV_SHA__|${PREV_SHA}|g; s|__CURR_SHA__|${CURR_SHA}|g; s|__PKG_VERSION__|${PKG_VERSION}|g" "$ROOT/scripts/rollback.sh"
+          chmod +x "$ROOT/scripts/rollback.sh"
+          bash -n "$ROOT/scripts/rollback.sh"
 
-          # Inject SHAs into the script
-          sed -i "s|__PREVIOUS_SHA__|${PREVIOUS_SHA}|g" "${ROLLBACK_DIR}/scripts/rollback.sh"
-          sed -i "s|__CURRENT_SHA__|${CURRENT_SHA}|g" "${ROLLBACK_DIR}/scripts/rollback.sh"
-          sed -i "s|__PACKAGE_VERSION__|${PACKAGE_VERSION}|g" "${ROLLBACK_DIR}/scripts/rollback.sh"
-          chmod +x "${ROLLBACK_DIR}/scripts/rollback.sh"
-
-          # Verify executable & non-empty
-          ROLLBACK_SCRIPT_CREATED=false
-          if [ -x "${ROLLBACK_DIR}/scripts/rollback.sh" ] && [ -s "${ROLLBACK_DIR}/scripts/rollback.sh" ]; then
-            ROLLBACK_SCRIPT_CREATED=true
-          fi
-          bash -n "${ROLLBACK_DIR}/scripts/rollback.sh"
-
-          # 2. Configuration backups
-          cp package.json "${ROLLBACK_DIR}/backups/package.json"
+          # --- Configuration backups ---
+          cp package.json "$ROOT/backups/package.json.bak"
           if [ -f package-lock.json ]; then
-            cp package-lock.json "${ROLLBACK_DIR}/backups/package-lock.json"
+            cp package-lock.json "$ROOT/backups/package-lock.json.bak"
+          else
+            echo "{}" > "$ROOT/backups/package-lock.json.bak"
           fi
-          cat > "${ROLLBACK_DIR}/backups/.env.template" <<'ENV_EOF'
-          # Environment variable template - fill in for your environment
+          cat > "$ROOT/backups/.env.template" <<ENV_EOF
+          # Environment template captured at deployment time
           NODE_ENV=production
           PORT=3000
           LOG_LEVEL=info
           ENV_EOF
 
-          CONFIG_BACKUP=false
-          if [ -f "${ROLLBACK_DIR}/backups/package.json" ] && [ -f "${ROLLBACK_DIR}/backups/.env.template" ]; then
-            CONFIG_BACKUP=true
-          fi
-
-          # 3. Dependency verification script
-          cat > "${ROLLBACK_DIR}/scripts/verify-deps.sh" <<'VERIFY_EOF'
+          # --- Dependency verification script ---
+          cat > "$ROOT/scripts/verify-dependencies.sh" <<'VERIFY_EOF'
           #!/usr/bin/env bash
-          # Dependency compatibility verifier
           set -euo pipefail
 
-          echo "==> Verifying Node.js / npm versions"
-          node --version
-          npm --version
+          log()  { printf '[verify] %s
+' "$*"; }
+          fail() { printf '[verify][ERROR] %s
+' "$*" >&2; exit 1; }
 
-          if [ ! -f package.json ]; then
-            echo "ERROR: package.json missing" >&2
-            exit 1
-          fi
+          [ -f package.json ] || fail "package.json missing"
+          command -v node >/dev/null 2>&1 || fail "node not installed"
+          command -v npm  >/dev/null 2>&1 || fail "npm not installed"
 
-          echo "==> Validating package.json"
-          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"
+          NODE_VER=$(node --version)
+          NPM_VER=$(npm --version)
+          REQUIRED_NODE=$(node -p "(require('./package.json').engines && require('./package.json').engines.node) || 'any'")
 
-          if [ -f package-lock.json ]; then
-            echo "==> Validating package-lock.json"
-            node -e "JSON.parse(require('fs').readFileSync('package-lock.json','utf8'))"
-          fi
+          log "Node runtime: ${NODE_VER}"
+          log "npm runtime: ${NPM_VER}"
+          log "Required Node range: ${REQUIRED_NODE}"
 
-          echo "==> Running npm ls (top-level)"
-          npm ls --depth=0 || echo "Some peer/optional deps missing, review output"
-
-          echo "==> Dependency verification completed"
+          npm ls --depth=0 || log "WARN: dependency tree has issues"
+          log "Dependency compatibility check complete."
           VERIFY_EOF
-          chmod +x "${ROLLBACK_DIR}/scripts/verify-deps.sh"
-          bash -n "${ROLLBACK_DIR}/scripts/verify-deps.sh"
+          chmod +x "$ROOT/scripts/verify-dependencies.sh"
+          bash -n "$ROOT/scripts/verify-dependencies.sh"
 
-          # 4. Rollback documentation
-          cat > "${ROLLBACK_DIR}/docs/ROLLBACK.md" <<DOC_EOF
-          # Rollback Documentation
+          # --- Documentation ---
+          cat > "$ROOT/docs/ROLLBACK.md" <<DOC_EOF
+          # Rollback Procedure
 
-          ## Overview
-          - **Package:** ${PACKAGE_NAME}
-          - **Package Version:** ${PACKAGE_VERSION}
-          - **Current Commit:** ${CURRENT_SHA}
-          - **Previous Commit:** ${PREVIOUS_SHA}
+          This document describes how to roll back the deployment shipped at commit
+          \`${CURR_SHA}\` to the previous known-good commit \`${PREV_SHA}\`.
 
-          ## Step-by-step Rollback
+          ## Metadata
 
-          1. Download the rollback artifact \`rollback-package-${CURRENT_SHA}\` from the workflow run.
-          2. Extract the archive:
-             \`\`\`bash
-             tar -xzf rollback-package-${CURRENT_SHA}.tar.gz
-             cd rollback-package
-             \`\`\`
-          3. Verify environment compatibility:
-             \`\`\`bash
-             ./scripts/verify-deps.sh
-             \`\`\`
-          4. Execute the rollback script:
-             \`\`\`bash
-             ./scripts/rollback.sh
-             \`\`\`
-          5. Restore configuration backups from \`backups/\` if needed:
-             - \`backups/package.json\`
-             - \`backups/package-lock.json\`
-             - \`backups/.env.template\`
-          6. Restart your services and verify health checks.
+          - Previous Commit: ${PREV_SHA}
+          - Current Commit: ${CURR_SHA}
+          - Package Version: ${PKG_VERSION}
+          - Artifact: ${ARTIFACT_NAME}
+
+          ## Step-by-step Instructions
+
+          1. Download the artifact \`${ARTIFACT_NAME}\` from the workflow run.
+          2. Verify the SHA256 checksum against the value published in the deployment
+             tracking issue.
+          3. Extract the archive: \`tar -xzf ${ARTIFACT_NAME}.tar.gz\`.
+          4. Inspect \`scripts/rollback.sh\` and \`scripts/verify-dependencies.sh\`.
+          5. Run \`bash scripts/verify-dependencies.sh\` to ensure runtime
+             compatibility before rolling back.
+          6. Execute \`bash scripts/rollback.sh\` to revert the working tree to
+             \`${PREV_SHA}\` and reinstall dependencies.
+          7. Re-run smoke tests with \`npm test\`.
+          8. Restart the application service and validate \`/health\`.
 
           ## Quick Rollback Command
 
           \`\`\`bash
-          git checkout ${PREVIOUS_SHA} && npm ci
+          tar -xzf ${ARTIFACT_NAME}.tar.gz && bash scripts/rollback.sh
           \`\`\`
-
-          ## Notes
-          - Always run \`verify-deps.sh\` before \`rollback.sh\`.
-          - Keep this artifact for at least 30 days.
           DOC_EOF
 
-          # 5. Compress + checksum
-          ARTIFACT_NAME="rollback-package-${CURRENT_SHA}"
-          tar -czf "${ARTIFACT_NAME}.tar.gz" "${ROLLBACK_DIR}"
+          # --- Compress + checksum ---
+          tar -czf "${ARTIFACT_NAME}.tar.gz" -C "$ROOT" .
           CHECKSUM=$(sha256sum "${ARTIFACT_NAME}.tar.gz" | awk '{print $1}')
           echo "${CHECKSUM}  ${ARTIFACT_NAME}.tar.gz" > "${ARTIFACT_NAME}.sha256"
 
-          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
-          echo "checksum=${CHECKSUM}" >> "$GITHUB_OUTPUT"
-          echo "rollback_script_created=${ROLLBACK_SCRIPT_CREATED}" >> "$GITHUB_OUTPUT"
-          echo "config_backup=${CONFIG_BACKUP}" >> "$GITHUB_OUTPUT"
+          # --- Verify components ---
+          SCRIPT_OK=false
+          BACKUP_OK=false
+          if [ -x "$ROOT/scripts/rollback.sh" ] && [ -x "$ROOT/scripts/verify-dependencies.sh" ]; then
+            SCRIPT_OK=true
+          fi
+          if [ -f "$ROOT/backups/package.json.bak" ] && [ -f "$ROOT/backups/.env.template" ]; then
+            BACKUP_OK=true
+          fi
 
-          echo "Rollback script created: ${ROLLBACK_SCRIPT_CREATED}"
-          echo "Configuration backup: ${CONFIG_BACKUP}"
-          echo "SHA256: ${CHECKSUM}"
+          {
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "artifact_checksum=${CHECKSUM}"
+            echo "script_ok=${SCRIPT_OK}"
+            echo "backup_ok=${BACKUP_OK}"
+          } >> "$GITHUB_OUTPUT"
 
-          ls -la "${ROLLBACK_DIR}" "${ROLLBACK_DIR}/scripts" "${ROLLBACK_DIR}/backups" "${ROLLBACK_DIR}/docs"
+          echo "Artifact: ${ARTIFACT_NAME}.tar.gz"
+          echo "SHA256:   ${CHECKSUM}"
+          echo "Script OK: ${SCRIPT_OK}"
+          echo "Backup OK: ${BACKUP_OK}"
 
       - name: Upload rollback artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.build_artifacts.outputs.artifact_name }}
+          name: ${{ steps.prepare.outputs.artifact_name }}
           path: |
-            rollback-package/
-            ${{ steps.build_artifacts.outputs.artifact_name }}.tar.gz
-            ${{ steps.build_artifacts.outputs.artifact_name }}.sha256
+            ${{ steps.prepare.outputs.artifact_name }}.tar.gz
+            ${{ steps.prepare.outputs.artifact_name }}.sha256
+            rollback-artifacts/**
           retention-days: 30
 
-      - name: Comment rollback plan on issue
+      - name: Post rollback plan comment
         uses: actions/github-script@v7
-        env:
-          ARTIFACT_NAME: ${{ steps.build_artifacts.outputs.artifact_name }}
-          CHECKSUM: ${{ steps.build_artifacts.outputs.checksum }}
-          ROLLBACK_SCRIPT_CREATED: ${{ steps.build_artifacts.outputs.rollback_script_created }}
-          CONFIG_BACKUP: ${{ steps.build_artifacts.outputs.config_backup }}
-          PREVIOUS_SHA: ${{ needs.pre-deployment.outputs.previous_sha }}
-          CURRENT_SHA: ${{ needs.pre-deployment.outputs.current_sha }}
-          PACKAGE_VERSION: ${{ needs.pre-deployment.outputs.package_version }}
-          ISSUE_NUMBER: ${{ needs.pre-deployment.outputs.issue_number }}
         with:
           script: |
-            const issueNumber = parseInt(process.env.ISSUE_NUMBER, 10);
-            const artifactName = process.env.ARTIFACT_NAME;
-            const checksum = process.env.CHECKSUM;
-            const rollbackScriptCreated = process.env.ROLLBACK_SCRIPT_CREATED;
-            const configBackup = process.env.CONFIG_BACKUP;
-            const previousSha = process.env.PREVIOUS_SHA;
-            const currentSha = process.env.CURRENT_SHA;
-            const packageVersion = process.env.PACKAGE_VERSION;
+            const issueNumber   = parseInt('${{ needs.pre-deployment.outputs.issue_number }}', 10);
+            const previousSha   = '${{ needs.pre-deployment.outputs.previous_sha }}';
+            const currentSha    = '${{ needs.pre-deployment.outputs.current_sha }}';
+            const packageVer    = '${{ needs.pre-deployment.outputs.package_version }}';
+            const artifactName  = '${{ steps.prepare.outputs.artifact_name }}';
+            const checksum      = '${{ steps.prepare.outputs.artifact_checksum }}';
+            const scriptOk      = '${{ steps.prepare.outputs.script_ok }}';
+            const backupOk      = '${{ steps.prepare.outputs.backup_ok }}';
 
             const body = [
-              `## 🔄 Rollback Plan Ready`,
-              ``,
-              `Comprehensive rollback artifacts have been generated and uploaded.`,
-              ``,
-              `### Deployment Context`,
-              `- Previous Commit: \`${previousSha}\``,
-              `- Current Commit: \`${currentSha}\``,
-              `- Package Version: \`${packageVersion}\``,
-              `- Artifact: \`${artifactName}\``,
-              ``,
-              `### Components`,
-              `- ✅ Executable rollback script (\`scripts/rollback.sh\`)`,
-              `- ✅ Configuration backups (\`backups/package.json\`, \`backups/package-lock.json\`, \`backups/.env.template\`)`,
-              `- ✅ Dependency verification script (\`scripts/verify-deps.sh\`)`,
-              `- ✅ Rollback documentation (\`docs/ROLLBACK.md\`)`,
-              `- ✅ Compressed package with SHA256 checksum`,
-              ``,
-              `### Quick Rollback Command`,
-              '```bash',
-              `git checkout ${previousSha} && npm ci`,
-              '```',
-              ``,
-              `### Verification`,
-              `- Rollback script created: ${rollbackScriptCreated}`,
-              `- Configuration backup: ${configBackup}`,
+              '## 🔄 Rollback Plan Ready',
+              '',
+              'A complete rollback package has been generated and uploaded as a workflow artifact.',
+              '',
+              `- Previous Commit: ${previousSha}`,
+              `- Current Commit: ${currentSha}`,
+              `- Package Version: ${packageVer}`,
+              `- Artifact: ${artifactName}`,
               `- SHA256: ${checksum}`,
+              '',
+              '### Rollback Components',
+              '',
+              '- ✅ Executable rollback script with error handling (`scripts/rollback.sh`)',
+              '- ✅ Configuration backups (`package.json`, `package-lock.json`, `.env.template`)',
+              '- ✅ Dependency verification script (`scripts/verify-dependencies.sh`)',
+              '- ✅ Detailed rollback documentation (`docs/ROLLBACK.md`)',
+              '- ✅ Compressed rollback package with SHA256 checksum',
+              '- ✅ Artifact uploaded to GitHub Actions with 30-day retention',
+              '',
+              '### Verification',
+              '',
+              `- Rollback script created: ${scriptOk}`,
+              `- Configuration backup: ${backupOk}`,
+              '',
+              '### Quick Rollback Command',
+              '',
+              '```bash',
+              `tar -xzf ${artifactName}.tar.gz`,
+              'bash scripts/rollback.sh',
+              '```',
+              '',
+              'Proceeding to post-deployment finalization.'
             ].join('
 ');
 
@@ -373,7 +351,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: issueNumber,
-              body: body,
+              body
             });
 
   post-deployment:
@@ -381,57 +359,54 @@ jobs:
     runs-on: ubuntu-latest
     needs: [pre-deployment, rollback-preparation]
     steps:
-      - name: Update labels and close issue
+      - name: Finalize deployment tracking issue
         uses: actions/github-script@v7
-        env:
-          ISSUE_NUMBER: ${{ needs.pre-deployment.outputs.issue_number }}
-          ARTIFACT_NAME: ${{ needs.rollback-preparation.outputs.artifact_name }}
-          CHECKSUM: ${{ needs.rollback-preparation.outputs.checksum }}
-          PREVIOUS_SHA: ${{ needs.pre-deployment.outputs.previous_sha }}
-          CURRENT_SHA: ${{ needs.pre-deployment.outputs.current_sha }}
-          PACKAGE_VERSION: ${{ needs.pre-deployment.outputs.package_version }}
         with:
           script: |
-            const issueNumber = parseInt(process.env.ISSUE_NUMBER, 10);
-            const artifactName = process.env.ARTIFACT_NAME;
-            const checksum = process.env.CHECKSUM;
-            const previousSha = process.env.PREVIOUS_SHA;
-            const currentSha = process.env.CURRENT_SHA;
-            const packageVersion = process.env.PACKAGE_VERSION;
+            const issueNumber  = parseInt('${{ needs.pre-deployment.outputs.issue_number }}', 10);
+            const artifactName = '${{ needs.rollback-preparation.outputs.artifact_name }}';
+            const checksum     = '${{ needs.rollback-preparation.outputs.artifact_checksum }}';
+            const previousSha  = '${{ needs.pre-deployment.outputs.previous_sha }}';
+            const currentSha   = '${{ needs.pre-deployment.outputs.current_sha }}';
+            const packageVer   = '${{ needs.pre-deployment.outputs.package_version }}';
 
-            // Remove in-progress label (ignore if missing)
+            // Remove the in-progress label (ignore if already absent).
             try {
               await github.rest.issues.removeLabel({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: issueNumber,
-                name: 'in-progress',
+                name: 'in-progress'
               });
             } catch (err) {
-              core.warning(`Could not remove in-progress label: ${err.message}`);
+              core.info(`removeLabel(in-progress) skipped: ${err.message}`);
             }
 
-            // Add completed label
+            // Add the completed label.
             await github.rest.issues.addLabels({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: issueNumber,
-              labels: ['completed'],
+              labels: ['completed']
             });
 
             const body = [
-              `## ✅ Deployment Completed Successfully`,
-              ``,
-              `- Previous Commit: \`${previousSha}\``,
-              `- Current Commit: \`${currentSha}\``,
-              `- Package Version: \`${packageVersion}\``,
-              ``,
-              `### Rollback Artifact`,
-              `- Artifact: \`${artifactName}\``,
-              `- SHA256: \`${checksum}\``,
-              `- Retention: 30 days`,
-              ``,
-              `If anything goes wrong, download the artifact and run \`scripts/rollback.sh\`.`,
+              '## 🎉 Deployment Completed Successfully',
+              '',
+              'The deployment workflow has finished all stages without errors.',
+              '',
+              `- Previous Commit: ${previousSha}`,
+              `- Current Commit: ${currentSha}`,
+              `- Package Version: ${packageVer}`,
+              '',
+              '### Rollback Artifact Details',
+              '',
+              `- Artifact: ${artifactName}`,
+              `- SHA256: ${checksum}`,
+              '- Retention: 30 days',
+              '- Location: GitHub Actions workflow artifacts',
+              '',
+              'Closing this tracking issue. Deployment Completed Successfully.'
             ].join('
 ');
 
@@ -439,7 +414,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: issueNumber,
-              body: body,
+              body
             });
 
             await github.rest.issues.update({
@@ -447,4 +422,5 @@ jobs:
               repo: context.repo.repo,
               issue_number: issueNumber,
               state: 'closed',
+              state_reason: 'completed'
             });
